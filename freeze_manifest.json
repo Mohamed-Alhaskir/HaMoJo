@@ -1,8 +1,8 @@
 {
-  "pipeline_version": "1.0.0",
-  "git_commit": "d586ea464dcb8e4b2ef5f9260b9a009534aca56f",
+  "pipeline_version": "1.0.1",
+  "git_commit": "48e288090372ce027515276cc902df4171369773",
   "working_tree_clean_at_freeze": true,
-  "frozen_at": "2026-04-14T16:26:11.247820+00:00",
+  "frozen_at": "2026-12-11T12:13:59.382649+00:00",
   "seeds": {
     "global": 42,
     "llm": 42
@@ -45,7 +45,7 @@
       "templates/instruments/lucas_pass5.j2": "df856d0e679fc4ee9f779c633ffb2136234e084c468bb9698f48562def54ec47",
       "templates/instruments/lucas_pass6.j2": "d263146da21c6a314e4c39ad5c563cc062483566ae0814b3da8c6bd606a4068f",
       "templates/instruments/lucas_pass7.j2": "c35b1f8cd38899cc5b7236e00aaed832659eed451d4df1c586a050c16adffb0f",
-      "templates/instruments/spikes_pass1.j2": "e401d97c84209e0be972104e2a15f8e6615def83b6d3dad4404a23475f2cf4cc",
+      "templates/instruments/spikes_pass1.j2": "e7ca69290212dd7a7334767fb833cb4b95703c5e58eea72ae6857a7bf1d1452a",
       "templates/instruments/spikes_pass2.j2": "ce3b61d4212333958c1b964c9b05909b2b4ead6449e175503dc2a6e1f69eed73",
       "templates/instruments/spikes_pass3.j2": "862fbb62d3bda57047e9d2b37eeb6fe3f42e17dc7e0d4283e3726ae0ccc54651",
       "templates/instruments/spikes_pass4.j2": "f0060b781e4561a25ccaf72f505182969e9696304c82f3f6aeec26b898c9c151",
@@ -55,39 +55,40 @@
       "instruments/Diabetes_CC.json": "91cac28695fdc58c9d40c1c1cf6c9e53c72a426698195548ee15853a6d5e93d3",
       "instruments/GSLP.json": "581a34703134232b6fef5a790318676f8f6d002b2ea401dfa8c858e828d5e175",
       "instruments/LP_Aufklaerung.json": "99b6979e4ca55bb06f76cc929d72a2987e1b4b03d026cc43b1c9728c1e3c7644",
-      "instruments/LUCAS.json": "49b6407bf646299527fa6df047ecda883254db493cc19770e4a9bfddeb1889c0",
+      "instruments/LUCAS.json": "250b7e1202202269f90656883b30b869d701fc4d8806f796f617a58657a0cc0c",
       "instruments/SPIKES.json": "ce69a165ee249575a9fda9b7ec8619c1228864e53cdc215f4a2b5df4aa36d7ef"
     },
-    "combined": "255d1c7ffdcab085bf87a4337f4679e3f2727965d03ed6e736a22e26f7e8ea09"
+    "combined": "d4f098443964e775b8b5745cae107f77472da5706ea5fb862653998de3ee44b8"
   },
   "source_code_hashes": {
     "files": {
-      "pipeline.py": "950d8e1177e5b867c196955e81c5ca4acf4b6542ae5cca354b591c2fe3142aa6",
-      "stages/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "pipeline.py": "b425339168877593546fb9205b8c29ba348c685182d5f81fbc6218e44e90db4b",
+      "stages/__init__.py": "af8f2877e50e2959dba6ed3678b10946da6211a0ce67962f8081538714b86d71",
       "stages/base.py": "2397cb6aec6fa1ce0548a9eee1d68760cc56681748d82c574b42969d176a3c47",
-      "stages/s1_ingest.py": "48bbaeecf270487c85d99b3a13dfa387ec88e025c20c6ba5afb4a045593f45f7",
-      "stages/s2_asr.py": "f12617cbec7329eedee54a8328c153c801c659377093fd3ea8280c68eab27516",
-      "stages/s3_features.py": "f563d6f4471f5d6e15d9ca1790b702b5932b5dee93c252993abcd1dd396f6d9c",
-      "stages/s4_video_analysis.py": "64b9f57e4dda4bba23941089d7ad42e42a704df48d42ce499bd92caaed2241c3",
-      "stages/s5_analysis.py": "bcf638485dabf5ca479ae020cdcd356519097ad2c035af6e64bb9bd7da6a7e95",
-      "stages/s6_translate.py": "d53ea43dd2f317dbdf9894713068b43170b5bfe41df6f7f6b3b1a8f4e0099f98",
-      "stages/s7_report.py": "b79933d9f01c8ca380e76763f76fb1cbc6f8120624317139e45be16ca06a0456",
+      "stages/s1_ingest.py": "e78657599be8c371b357b131d6c692d9c7f0cf2ada1f4e1604c993b6bd1aa549",
+      "stages/s2_asr.py": "a8efb1d17a5dc546cacfb2e2ec58fe2f4187d95d53e83ca666647a965aa61328",
+      "stages/s3_features.py": "ab3dcb35ab4f641bd08b16eb529b340280eddd4251603548ca764d20024e2391",
+      "stages/s4_video_analysis.py": "5a48704bdaf3ee3355b3511f37886130fce66e32a253452b9f9b21851c4ffd97",
+      "stages/s5_analysis.py": "25e6969608e67d575a0df860e08fb6218eb1b11494a66687bb78b864d00ed5cf",
+      "stages/s7_report.py": "67e9b21ec0a59ce81f9e4190cb295085ca185275fad9219248892a2148adbabf",
       "utils/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "utils/artifact_io.py": "b5d1782e3696934e604d8bcb01d1467c9326fbf22c0d89cecb8c3765aea84c1d",
       "utils/freeze.py": "bebd6c29da3742ebc1204aab86db1228c33f58eba8c08d86b308f74ff7b30d6f",
       "utils/json_utils.py": "b52838e7c302802ecc3c3ee9f13afcd926c5ee19de4a137779d59fa0db54e90d",
-      "utils/llm_backends.py": "706150c8aef64dd4ea46dd76c82114fea06a3feb6e1b511533edb21afe276134",
+      "utils/llm_backends.py": "db032c281583fdd15895c2f76370f51e1b8791aeb38e8333f9d56dcc66b8378d",
       "utils/logging_setup.py": "e0a8084474800e9b0672d7fc882bfd04f7ae6f8f83941b128fa3a0465a184a75",
       "utils/scenario_map.py": "73af314272684d0d71eb510b0d3c2890210708eb7e35fb7d280e30d0ea51a4de",
       "utils/scorers/__init__.py": "1390dcbf33435c5cd74be917f5abfd149eb81cfc6f8a40a8f11e8e4328fc6b3c",
-      "utils/scorers/instrument_scorer.py": "2d9399a1e6607297e33abcbb23bdec2b40aa34a3806d518ae0ef3e1f8e9f30c0"
+      "utils/scorers/instrument_scorer.py": "942633c6d185bc21573233cd466cef26e0841af873fb7b636aa94d0f93300285",
+      "utils/speaker_roles.py": "1580b5be9e8e96acef8165b90c4a910821b37180674ba1688420bff25e3d44b7",
+      "utils/vram_sampler.py": "e715dbf3a3998535303927cbd1ba4991bdd2f396295db67fce3cac8b87ab1fb6"
     },
-    "combined": "309741a4a7910a42696e473dbd7393f5e954fec7fbf0c4688c32aabd90c366d4"
+    "combined": "321be4e5d48cc772419067bb34c482df024be00947cc93c047bef5c48efecdf5"
   },
-  "config_hash": "333bb3bbdfbcbdf5aceb4a855db3512a985e9baf056f05c066a0ea626ed437a3",
+  "config_hash": "a2fb0bf45e290fe72a51361eaedf69eef1c4c816b891da311cc843b213c5b311",
   "environment": {
     "python_version": "3.11.14",
-    "platform": "Linux-6.8.0-107-generic-x86_64-with-glibc2.39",
+    "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.39",
     "machine": "x86_64",
     "processor": "x86_64",
     "pkg_llama_cpp_python": "0.3.16",
@@ -99,5 +100,5 @@
     "pkg_transformers": "5.2.0",
     "pkg_jinja2": "3.1.6"
   },
-  "manifest_digest": "687f6ce35f082c67"
+  "manifest_digest": "79fb0a71e58510df"
 }
