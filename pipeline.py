@@ -9,14 +9,10 @@ Stage order
 -----------
   1. ingest         — validate video, extract audio, split quadrants
   2. asr            — transcription + speaker diarization
-  3. features       — verbal interaction metrics + phase segmentation
+  3. features       — interaction metrics for LUCAS item H
   4. video_analysis — non-verbal behaviour (MediaPipe, LUCAS-aligned)
   5. analysis       — LLM assessment (assembles context from 2+3+4)
   6. report         — render standardized feedback report
-
-Note: features (3) must run before video_analysis (4) because video
-analysis uses ctx["artifacts"]["features"]["phases"] for per-phase NVB
-summaries.
 
 Usage
 -----
@@ -51,46 +47,32 @@ if not hasattr(np, "PINF"):
 if not hasattr(np, "NINF"):
     np.NINF = -np.inf
 
+from stages import STAGE_OUTPUT_DIRS
 from stages.s1_ingest import DataIngestionStage
 from stages.s2_asr import ASRStage
 from stages.s3_features import FeatureExtractionStage
 from stages.s4_video_analysis import VideoAnalysisStage
 from stages.s5_analysis import LLMAnalysisStage
-from stages.s6_translate import TranslationStage
 from stages.s7_report import ReportGenerationStage
 from utils.freeze import FreezeManifest
 from utils.logging_setup import setup_logging
 from utils.json_utils import JSONEncoder, sanitize_for_json
+from utils.vram_sampler import VRAMSampler
 
 # ---------------------------------------------------------------------------
 # Pipeline version — increment on ANY change to code, prompts, or models
 # ---------------------------------------------------------------------------
-PIPELINE_VERSION = "1.0.0"
+PIPELINE_VERSION = "1.0.1"
 
-# ---------------------------------------------------------------------------
-# Mapping from stage name → the output subdirectory that stage writes to.
-# This is the single source of truth used by both the stage itself and the
-# checkpoint logic, so they can never disagree.
-# ---------------------------------------------------------------------------
-STAGE_OUTPUT_DIRS: dict[str, str] = {
-    "ingest":         "01_ingest",
-    "asr":            "02_asr",
-    "features":       "03_features",
-    "video_analysis": "04_video_analysis",
-    "analysis":       "05_analysis",
-    #"translate":      "06_translate",
-    "report":         "07_report",
-}
-
-# Stage execution order. features must precede video_analysis because
-# video_analysis reads ctx["artifacts"]["features"]["phases"].
+# Stage execution order.
+# STAGE_OUTPUT_DIRS lives in stages/__init__.py so stages can import it without
+# creating a circular dependency on pipeline.py.
 STAGE_ORDER = [
     "ingest",
     "asr",
     "features",
     "video_analysis",
     "analysis",
-    #"translate",
     "report",
 ]
 
@@ -138,7 +120,6 @@ class Pipeline:
             "features":       FeatureExtractionStage(self.config),
             "video_analysis": VideoAnalysisStage(self.config),
             "analysis":       LLMAnalysisStage(self.config),
-            "translate":      TranslationStage(self.config),
             "report":         ReportGenerationStage(self.config),
         }
 
@@ -285,7 +266,62 @@ class Pipeline:
             "artifacts": {},
         }
 
-        for stage_name in STAGE_ORDER:
+        # ── VRAM sampler (Block 3) ─────────────────────────────────────
+        # One JSONL row per second per GPU; stage label is updated by the
+        # loop below. Quietly no-ops if pynvml and nvidia-smi are both
+        # unavailable (e.g. on a CPU-only dev box).
+        vram_cfg = (self.config.get("monitoring") or {}).get("vram", {})
+        vram_sampler = VRAMSampler(
+            output_path=output_base / "vram_samples.jsonl",
+            interval_s=float(vram_cfg.get("interval_s", 1.0)),
+            gpu_ids=vram_cfg.get("gpu_ids"),
+            logger=self.logger,
+        )
+        vram_sampler.start()
+        ctx["_vram_sampler"] = vram_sampler
+
+        try:
+            ctx = self._run_stages(ctx, output_base, STAGE_ORDER, only_stages, force, vram_sampler)
+        finally:
+            vram_sampler.stop()
+            ctx.pop("_vram_sampler", None)
+
+        # Save pipeline run metadata
+        meta_path = output_base / "pipeline_meta.json"
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "session_id": session_id,
+                    "pipeline_version": PIPELINE_VERSION,
+                    "manifest_hash": self.frozen_manifest["manifest_digest"] if self.frozen_manifest else self.manifest.digest(),
+                    "timestamps": sanitize_for_json(ctx["timestamps"]),
+                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                    "llm_seed_override": os.environ.get("HAMOJO_LLM_SEED_OVERRIDE"),
+                },
+                f,
+                indent=2,
+                cls=JSONEncoder,
+            )
+
+        self.logger.info("=" * 70)
+        self.logger.info(f"PIPELINE COMPLETE — session: {session_id}")
+        self.logger.info(
+            f"Report: {ctx['artifacts'].get('report_path', 'N/A')}"
+        )
+        self.logger.info("=" * 70)
+
+        return ctx
+
+    def _run_stages(
+        self,
+        ctx: dict,
+        output_base: Path,
+        stage_order,
+        only_stages,
+        force: bool,
+        vram_sampler: VRAMSampler,
+    ) -> dict:
+        for stage_name in stage_order:
             stage = self.stages[stage_name]
             stage_is_selected = only_stages is None or stage_name in only_stages
 
@@ -308,6 +344,7 @@ class Pipeline:
                 continue
 
             self.logger.info(f"--- Stage: {stage_name} ---")
+            vram_sampler.set_stage(stage_name)
 
             t0 = time.perf_counter()
             try:
@@ -321,10 +358,17 @@ class Pipeline:
                 raise
 
             elapsed = time.perf_counter() - t0
+            stage_warnings = ctx.get("stage_warnings", {}).get(stage_name)
             ctx["timestamps"][stage_name] = {
-                "status": "OK",
+                "status": "OK_WITH_WARNINGS" if stage_warnings else "OK",
                 "elapsed_s": round(elapsed, 2),
             }
+            if stage_warnings:
+                ctx["timestamps"][stage_name]["warnings"] = stage_warnings
+                self.logger.warning(
+                    f"Stage '{stage_name}' completed WITH WARNINGS: "
+                    f"{stage_warnings}"
+                )
 
             self._save_checkpoint(output_base, stage_name, ctx)
             self.logger.info(f"    ✓ {stage_name} completed in {elapsed:.2f}s")
@@ -339,29 +383,6 @@ class Pipeline:
                 if key in ctx["artifacts"] and not isinstance(ctx["artifacts"][key], str):
                     ctx["artifacts"][key] = ctx["artifacts"].get(f"{key}_path", f"[slimmed after {stage_name}]")
                     self.logger.debug(f"    ↓ ctx['artifacts']['{key}'] slimmed to path reference")
-        
-        # Save pipeline run metadata
-        meta_path = output_base / "pipeline_meta.json"
-        with open(meta_path, "w", encoding="utf-8") as f:
-            json.dump(
-                {
-                    "session_id": session_id,
-                    "pipeline_version": PIPELINE_VERSION,
-                    "manifest_hash": self.frozen_manifest["manifest_digest"] if self.frozen_manifest else self.manifest.digest(),
-                    "timestamps": sanitize_for_json(ctx["timestamps"]),
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                },
-                f,
-                indent=2,
-                cls=JSONEncoder,
-            )
-
-        self.logger.info("=" * 70)
-        self.logger.info(f"PIPELINE COMPLETE — session: {session_id}")
-        self.logger.info(
-            f"Report: {ctx['artifacts'].get('report_path', 'N/A')}"
-        )
-        self.logger.info("=" * 70)
 
         return ctx
 

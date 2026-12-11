@@ -120,11 +120,11 @@
       },
       "description": "Bewertet ob der Kliniker die Bezugsperson begruesst, sich vorstellt und den Gespraechsgrund erklaert. Alle vier Elemente muessen vorhanden sein fuer volle Punktzahl.",
       "scoring_guidance": {
-        "1": "Mindestens DREI der vier Elemente vorhanden, darunter zwingend (i) Begruessung UND (iv) Nennung des Gespraechsgrunds. Das Fehlen eines einzelnen Elements — insbesondere (ii) Name oder (iii) Rolle — fuehrt NICHT zu Score 0, solange der Gespraechseinstieg insgesamt erkennbar und angemessen ist.",
-        "0": "Zwei oder mehr der Elemente (i)-(iv) fehlen, ODER sowohl Begruessung (i) als auch Gespraechsgrund (iv) fehlen."
+        "1": "Mindestens DREI der vier Elemente vorhanden, darunter zwingend (i) Begruessung UND (iv) Nennung des Gespraechsgrunds. Das Fehlen eines einzelnen Elements — (ii) Name oder (iii) Rolle — fuehrt NICHT zu Score 0, solange der Gespraechseinstieg insgesamt erkennbar und angemessen ist.",
+        "0": "Zwei oder mehr der Elemente (i)-(iv) fehlen, ODER Begruessung (i) oder Gespraechsgrund (iv) fehlt."
       },
       "evaluation_notes": [
-        "Scanne die Eroeffnungssequenz des Gespraechs — sie kann nach 30 Sekunden oder nach 5 Minuten einsetzen. Bewerte die ERSTE vollstaendige Eroeffnungssequenz, unabhaengig vom Zeitpunkt.",
+        "Scanne die Eroeffnungssequenz des Gespraechs. Bewerte die ERSTE vollstaendige Eroeffnungssequenz, unabhaengig vom Zeitpunkt.",
         "Dokumentiere in der justification, welche Elemente vorhanden/fehlend sind.",
         "Score 1 erfordert mindestens 3 der 4 Elemente. Das Fehlen eines einzelnen Elements (z.B. nur Name oder nur Rolle fehlt) fuehrt NICHT automatisch zu Score 0.",
         "Element (iv) 'Erklaert warum er/sie die Bezugsperson anspricht' erfordert KEINEN expliziten Meta-Satz ('Ich bin hier weil...'). Es genuegt, wenn der Kliniker den medizinischen Anlass nennt der das Gespraech notwendig macht — Symptome, Befunde, geplante Massnahmen. Jede Nennung eines medizinischen Sachverhalts, einer Symptomatik, eines Befunds oder einer geplanten Massnahme erfuellt Element (iv). Pruefe die gesamte Eroeffnungssequenz als Einheit."
@@ -135,7 +135,12 @@
           "type": "llm_medical_reason_check",
           "speaker": "SPEAKER_00",
           "max_seconds": 120,
-          "justification_pattern": "(iv)",
+          "element": "iv",
+          "required_elements": [
+            "i",
+            "iv"
+          ],
+          "min_elements_present": 3,
           "blocked_score": 0,
           "forced_score": 1,
           "prompt": "Prüfe ob SPEAKER_00 in den folgenden Transkriptsegmenten einen medizinischen Anlass für das Gespräch nennt — z.B. Symptome, Befunde, eine Diagnose oder eine geplante Maßnahme. Antworte AUSSCHLIESSLICH mit einem JSON-Objekt:\n{\"medical_reason_found\": true/false, \"keyword\": \"<das gefundene medizinische Thema oder leer>\", \"timestamp\": \"<MM:SS des Segments oder leer>\"}",
@@ -233,7 +238,8 @@
           "threshold": 0.65,
           "blocked_score": 2,
           "forced_score": 1,
-          "message": "D1 VIOLATION: gaze={value:.1%} < 65% but rating=2 -> forced to 1"
+          "message": "D1 VIOLATION: gaze={value:.1%} < 65% but rating=2 -> forced to 1",
+          "as_shown_percent": true
         },
         {
           "type": "reliability_gate",

@@ -46,7 +46,7 @@ Der Kliniker (SPEAKER_00) spricht ausschließlich mit einer **Bezugsperson des P
 
 ---
 
-## Pflichtprozess — Rapportscan für DM_S_4 (ZWINGEND vor DM_S_4-Bewertung)
+{% if items|selectattr('id', 'equalto', 'DM_S_4')|list %}## Pflichtprozess — Rapportscan für DM_S_4 (ZWINGEND vor DM_S_4-Bewertung)
 
 Durchsuche das GESAMTE Transkript (nicht nur die ersten 2 Minuten) systematisch nach Rapport-Signalen:
 - **Namensverwendung:** Spricht SPEAKER_00 die Bezugsperson oder das Kind beim Namen an? (z.B. "Frau [Nachname]", "die kleine Anna", "Ihr Sohn Lukas")
@@ -62,7 +62,7 @@ Beginne die DM_S_4-justification mit: `RAPPORT-SCAN: [Fundstellen] ...` oder `RA
 
 ---
 
-## Anweisungen
+{% endif %}## Anweisungen
 
 Bewerte die {{ items|length }} S-Phase Item(s) in diesem Durchgang. {% if items|selectattr('id', 'equalto', 'DM_S_4')|list %}Führe für DM_S_4 zuerst den Rapportscan durch. {% endif %}Prüfe das gesamte Transkript — S-Phase Verhalten kann sich über den Gesprächsbeginn hinaus erstrecken.
 

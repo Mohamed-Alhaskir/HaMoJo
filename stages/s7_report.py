@@ -26,9 +26,14 @@ Report IDs use a blinded label for evaluation (e.g. REPORT_session123).
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from stages import STAGE_OUTPUT_DIRS
 from stages.base import BaseStage
 
 # LUCAS section groupings for report layout
+# Checklists on conversation structure get their own report section (like SPIKES);
+# the other non-LUCAS instruments form the Clinical Content section.
+_STRUCTURE_INSTRUMENTS = ("GSLP",)
+
 _LUCAS_SECTIONS = {
     "Introductions":               ["A", "B"],
     "General":                     ["C", "D", "E", "F", "G", "H"],
@@ -109,7 +114,7 @@ class ReportGenerationStage(BaseStage):
 
     def run(self, ctx: dict) -> dict:
         cfg = self._get_stage_config("report")
-        output_dir = Path(ctx["output_base"]) / "07_report"
+        output_dir = Path(ctx["output_base"]) / STAGE_OUTPUT_DIRS["report"]
         output_dir.mkdir(parents=True, exist_ok=True)
         analysis   = ctx["artifacts"]["analysis"]
         session_id = ctx["session_id"]
@@ -218,17 +223,38 @@ class ReportGenerationStage(BaseStage):
                     f"but computed={total_computed}. Using computed."
                 )
 
+        # LUCAS denominator.  Normally the full 18-point scale, but if a
+        # scoring pass dropped out the report would otherwise divide a partial
+        # score by 18 and look artificially low.  Use the max of the items
+        # actually present so the percentage is honest, keep the full-scale
+        # max as a reference field, and flag the report as incomplete.
+        full_max = sum(_ITEM_MAX_SCORE.values())          # 18
+        present_ids = {it["item_id"] for it in items}
+        present_max = sum(_ITEM_MAX_SCORE.get(i, 0) for i in present_ids)
+        missing_ids = [i for i in "ABCDEFGHIJ" if i not in present_ids]
+        denom = present_max or full_max
+
         report = {
             "report_id":            report_id,
             "generated_at":         datetime.now(timezone.utc).isoformat(),
             "pipeline_version":     ctx["manifest"].get("pipeline_version", "unknown"),
             "manifest_digest":      ctx["manifest"].get("manifest_digest", "unknown"),
             "lucas_total_score":    total_computed,
-            "lucas_max_score":      18,
-            "score_percentage":     round(total_computed / 18 * 100, 1),
+            "lucas_max_score":      denom,
+            "lucas_full_max_score": full_max,
+            "score_percentage":     round(total_computed / denom * 100, 1),
             "overall_summary":      lucas.get("overall_summary", ""),
             "items":                items,
         }
+
+        if missing_ids:
+            report["incomplete"] = True
+            report["missing_item_ids"] = missing_ids
+            self.logger.warning(
+                f"Report {report_id}: LUCAS incomplete — missing items "
+                f"{missing_ids}; score_percentage uses reduced max "
+                f"{denom}/{full_max}"
+            )
 
         if cfg.get("include_timestamps", True):
             report["processing_times"] = ctx.get("timestamps", {})
@@ -348,11 +374,10 @@ class ReportGenerationStage(BaseStage):
                         score_str = "NA"
                     else:
                         score_str = f"{score}/{max_score}"
-                    crit = ' <span class="cc-crit-badge">CRIT</span>' if it.get("critical") else ""
                     rows += (
                         f'<div class="sc-row">'
                         f'<span class="sc-id">{_item_id(it)}</span>'
-                        f'<span class="sc-name">{it["name"]}{crit}</span>'
+                        f'<span class="sc-name">{it["name"]}</span>'
                         f'<span class="sc-bar">{_bar(score, max_score)}</span>'
                         f'<span class="sc-score">{score_str}</span>'
                         f'<span class="rating-lbl {_lbl_cls(label)}">{label}</span>'
@@ -406,7 +431,7 @@ class ReportGenerationStage(BaseStage):
 
                     # Strengths / gaps / next steps (LUCAS only)
                     cols_block = ""
-                    if show_cols:
+                    if show_cols and any(it.get(k) for k in ("strengths", "gaps", "next_steps")):
                         cols_block = f"""
                 <div class="card-cols">
                   <div class="card-col">
@@ -423,18 +448,13 @@ class ReportGenerationStage(BaseStage):
                   </div>
                 </div>"""
 
-                    # Critical miss card styling
-                    is_crit_miss = it.get("critical", False) and it.get("rating") == 0
-                    card_cls = "item-card item-card--critical-miss" if is_crit_miss else "item-card"
-                    crit_badge = ' <span class="cc-crit-badge">CRITICAL</span>' if it.get("critical") else ""
-
                     cards += f"""
-              <div class="{card_cls}">
+              <div class="item-card">
                 <div class="card-head">
                   <div class="card-title">
                     <span class="card-id">{_item_id(it)}</span>
                     <div>
-                      <div class="card-name">{it["name"]}{crit_badge}</div>
+                      <div class="card-name">{it["name"]}</div>
                       <div class="card-cat">{it.get("category","")}</div>
                     </div>
                   </div>
@@ -558,29 +578,61 @@ class ReportGenerationStage(BaseStage):
         gen_at  = (report.get("generated_at", "") or "")[:19].replace("T", " ")
         summary = report.get("overall_summary", "")
 
-        # ── Clinical Content scorecard + detail cards ───────────────────
+        # ── Structure checklists (GSLP) and Clinical Content ────────────
+        def _score_box(label: str, raw, max_score, pct) -> str:
+            return (
+                '<div class="cc-score-panel" style="margin-bottom:8px;"><div class="cc-score-box">'
+                f'<div class="cc-score-label">{label}</div>'
+                f'<div class="cc-score-num">{raw}/{max_score}</div>'
+                f'<div class="cc-score-pct">{pct}%</div>'
+                '</div></div>'
+            )
+
+        def _seq_line(check: dict, label: str) -> str:
+            ok = check.get("sequence_correct")
+            return (
+                f'<div class="sp-seq {"seq-ok" if ok else "seq-bad"}"><strong>{label}:</strong> '
+                f'{"Correct &nbsp;✓" if ok else "&mdash; " + check.get("sequence_note", "")}</div>'
+            )
+
+        structure_html = ""
         cc_html = ""
         cc_data = report.get("clinical_content")
         if cc_data and not cc_data.get("parse_error"):
             cc_items = cc_data.get("items", [])
-            critical_misses = cc_data.get("critical_misses", [])
+            by_instrument = cc_data.get("by_instrument", {})
+            sequence_checks = cc_data.get("sequence_checks", {})
+
+            # Structure checklists get their own section, laid out like SPIKES
+            shown = set()
+            for inst in _STRUCTURE_INSTRUMENTS:
+                summary_inst = by_instrument.get(inst)
+                if not summary_inst:
+                    continue
+                shown.add(inst)
+                st_items = [it for it in cc_items if _item_id(it) in summary_inst["item_ids"]]
+                cc_items = [it for it in cc_items if _item_id(it) not in summary_inst["item_ids"]]
+                st_cats = _ordered_cats(st_items)
+                seq = _seq_line(sequence_checks[inst], "Sequence") if inst in sequence_checks else ""
+                structure_html += f"""
+            <div style="margin-top:36px;">
+              <div class="section-header" style="margin-bottom:10px;">
+                <span class="section-title">{inst} &mdash; {summary_inst.get("name", "")}</span>
+              </div>
+              <div class="card-plain" style="padding:12px 16px;margin-bottom:16px;">
+                {_score_box(f"Total {inst} Score", summary_inst.get("raw_score"), summary_inst.get("max_possible_score"), summary_inst.get("normalised_score_pct"))}
+                {seq}
+              </div>
+              {_build_scorecard(f"Score Dashboard &mdash; {inst}", st_cats, st_items)}
+            </div>
+            {_build_detail_cards(st_cats, st_items)}"""
+
+        if cc_data and not cc_data.get("parse_error") and cc_items:
             critical_fps    = cc_data.get("critical_false_positives", [])
             has_miss        = cc_data.get("has_critical_miss", False)
             overall_note    = cc_data.get("overall_clinical_note", "")
 
-            # Critical miss banner
             banner_html = ""
-            if critical_misses:
-                miss_lis = "".join(
-                    f"<li><strong>{m['id']} — {m['name']}</strong>: {m['justification']}</li>"
-                    for m in critical_misses
-                )
-                banner_html = (
-                    '<div class="cc-banner">'
-                    '<div class="cc-banner-title">Critical Miss — Immediate Feedback Required</div>'
-                    f'<ul class="cc-banner-items">{miss_lis}</ul>'
-                    '</div>'
-                )
             if critical_fps:
                 fp_lis = "".join(
                     f"<li><strong>{m['id']} — {m['name']}</strong>: {m['justification']}</li>"
@@ -593,6 +645,17 @@ class ReportGenerationStage(BaseStage):
                     f'<ul class="cc-banner-items" style="color:#7c2d12;">{fp_lis}</ul>'
                     '</div>'
                 )
+
+            clinical = {k: v for k, v in by_instrument.items() if k not in shown}
+            if clinical:
+                totals_html = "".join(
+                    _score_box(f"Total {inst} Score", s.get("raw_score"), s.get("max_possible_score"), s.get("normalised_score_pct"))
+                    for inst, s in clinical.items()
+                )
+            else:   # analysis.json written before by_instrument existed
+                totals_html = _score_box("Total Clinical Content Score", cc_data.get("raw_score", "—"),
+                                         cc_data.get("max_possible_score", "—"), cc_data.get("normalised_score_pct", "—"))
+            seq_html = "".join(_seq_line(chk, f"Sequence ({inst})") for inst, chk in sequence_checks.items() if inst not in shown)
 
             cc_cats = _ordered_cats(cc_items)
 
@@ -608,6 +671,10 @@ class ReportGenerationStage(BaseStage):
                 <span class="section-title">Clinical Content Assessment</span>
               </div>
               {banner_html}
+              <div class="card-plain" style="padding:12px 16px;margin-bottom:16px;">
+                {totals_html}
+                {seq_html}
+              </div>
               {"<p style='margin:0 0 16px;font-size:13px;color:#374151;'>" + overall_note + "</p>" if overall_note else ""}
               {cc_scorecard}
             </div>
@@ -942,11 +1009,6 @@ a {{ color: var(--accent); }}
   border-radius: var(--radius);
   padding: 18px 22px;
   margin-bottom: 12px;
-}}
-.item-card--critical-miss {{
-  border-left: 4px solid #dc2626;
-  background: #fef2f2;
-  page-break-inside: avoid;
 }}
 .card-head {{
   display: flex;
@@ -1368,11 +1430,12 @@ a {{ color: var(--accent); }}
   <!-- ⑤ DETAILED ITEM FEEDBACK -->
   {sections_html}
 
-  <!-- ⑥ CLINICAL CONTENT -->
-  {cc_html}
-
-  <!-- ⑦ SPIKES ANNOTATION -->
+  <!-- ⑥ CONVERSATION STRUCTURE: SPIKES or GSLP -->
   {spikes_html}
+  {structure_html}
+
+  <!-- ⑦ CLINICAL CONTENT -->
+  {cc_html}
 
   <!-- ⑦ ASSESSOR NOTES / OBSERVATION LOG -->
   <div class="notes-panel">
@@ -1607,15 +1670,6 @@ window.addEventListener('beforeprint', prepareForPrint);
 .cc-rating-1 {{ color: #d97706; font-weight: 700; }}
 .cc-rating-0 {{ color: #dc2626; font-weight: 700; }}
 .cc-rating-na {{ color: #94a3b8; font-style: italic; }}
-.cc-crit-badge {{
-  font-size: 10px;
-  background: #dc2626;
-  color: #fff;
-  border-radius: 3px;
-  padding: 1px 5px;
-  margin-left: 4px;
-  vertical-align: middle;
-}}
 .cc-cat-header td {{
   background: #e9eef5 !important;
   font-weight: 700;

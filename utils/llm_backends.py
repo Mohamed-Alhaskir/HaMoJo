@@ -8,17 +8,35 @@ Supports llama_cpp and vllm backends.
 from __future__ import annotations
 
 import logging
+import os
 
 
 class LLMBackend:
-    """Abstract base for LLM backends."""
+    """Abstract base for LLM backends.
+
+    After every successful ``generate()`` call, implementations populate
+    ``self.last_usage`` with whatever token-count info the backend exposes
+    (``prompt_tokens``, ``completion_tokens``, ``total_tokens``). This is a
+    side-channel for telemetry capture by the scorer; the return value of
+    ``generate()`` itself stays the raw text string for backward compatibility.
+    """
+
+    last_usage: dict
+
+    def __init__(self):
+        self.last_usage = {}
 
     def generate(self, prompt: str, cfg: dict) -> str:
         raise NotImplementedError
 
+    def count_tokens(self, text: str) -> int | None:
+        """Token count for ``text`` using the backend's tokenizer, or None if unavailable."""
+        return None
+
 
 class LlamaCppBackend(LLMBackend):
     def __init__(self, cfg: dict, logger_instance: logging.Logger | None = None):
+        super().__init__()
         self.logger = logger_instance or logging.getLogger(__name__)
         self._model = None
         self._cfg = cfg
@@ -40,7 +58,26 @@ class LlamaCppBackend(LLMBackend):
 
         requested_ctx  = cfg.get("context_length", 8192)
         n_gpu_layers   = cfg.get("n_gpu_layers", -1)
-        seed           = cfg.get("seed", 42)
+        # Seed precedence: HAMOJO_LLM_SEED_OVERRIDE env var > cfg["seed"] > 42.
+        # The override lets run_determinism_runs.py vary the seed across the
+        # Block-2 determinism runs of the sampling cells without mutating the
+        # config (which is hashed by the freeze manifest).
+        seed_override = os.environ.get("HAMOJO_LLM_SEED_OVERRIDE")
+        if seed_override is not None:
+            try:
+                seed = int(seed_override)
+                self.logger.info(
+                    f"LLM seed overridden by HAMOJO_LLM_SEED_OVERRIDE: "
+                    f"{seed} (cfg seed was {cfg.get('seed', 42)})"
+                )
+            except ValueError:
+                self.logger.warning(
+                    f"HAMOJO_LLM_SEED_OVERRIDE={seed_override!r} is not an "
+                    f"integer — ignoring, using cfg seed."
+                )
+                seed = cfg.get("seed", 42)
+        else:
+            seed = cfg.get("seed", 42)
 
         # Build kwargs — only add type_k/type_v/flash_attn if explicitly set
         # in config, so we don't break older llama-cpp-python versions that
@@ -113,15 +150,54 @@ class LlamaCppBackend(LLMBackend):
 
     def generate(self, prompt: str, cfg: dict) -> str:
         self._load(cfg)
-        response = self._model(
-            prompt,
-            max_tokens=cfg.get("max_tokens", 6144),
+        # Off by default: the validated runs reused the cached start of the previous prompt, so a
+        # different call order can tip a borderline rating. On: every prompt is computed from scratch.
+        if cfg.get("reset_cache_per_call", False):
+            self._model.reset()
+        max_tokens = max(
+            cfg.get("max_tokens", 6144),
+            cfg.get("min_max_tokens", 0),
+        )
+        # Core sampling params. top_k / min_p are only forwarded when set in
+        # config, so the default (greedy / non-reasoning) configuration is
+        # unchanged; the reasoning cells set them to their developer-recommended
+        # values (Qwen3 reasoning: top_k=20, min_p=0; Magistral: no top_k).
+        sampling = dict(
             temperature=cfg.get("temperature", 0.0),
             top_p=cfg.get("top_p", 1.0),
             repeat_penalty=cfg.get("repeat_penalty", 1.05),
-            stop=None,
         )
+        if "top_k" in cfg:
+            sampling["top_k"] = cfg["top_k"]
+        if "min_p" in cfg:
+            sampling["min_p"] = cfg["min_p"]
+        # NB: the RNG seed is set on the Llama() constructor in _load(); it is
+        # not passed per call, for compatibility with older llama-cpp-python.
+        if cfg.get("use_chat_completion", False):
+            response = self._model.create_chat_completion(
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=max_tokens,
+                **sampling,
+            )
+            self.last_usage = dict(response.get("usage") or {})
+            return response["choices"][0]["message"].get("content") or ""
+        response = self._model(
+            prompt,
+            max_tokens=max_tokens,
+            stop=None,
+            **sampling,
+        )
+        self.last_usage = dict(response.get("usage") or {})
         return response["choices"][0]["text"]
+
+    def count_tokens(self, text: str) -> int | None:
+        """Use the loaded llama.cpp tokenizer to count tokens in ``text``."""
+        if self._model is None or not text:
+            return 0 if text == "" else None
+        try:
+            return len(self._model.tokenize(text.encode("utf-8"), add_bos=False))
+        except Exception:
+            return None
 
     def unload(self) -> None:
         if self._model is not None:
@@ -134,6 +210,7 @@ class LlamaCppBackend(LLMBackend):
 
 class VLLMBackend(LLMBackend):
     def __init__(self, cfg: dict, logger_instance: logging.Logger | None = None):
+        super().__init__()
         self.logger = logger_instance or logging.getLogger(__name__)
         self._model = None
         self._cfg = cfg
@@ -148,10 +225,24 @@ class VLLMBackend(LLMBackend):
             raise
         model_name = cfg.get("model_name", cfg.get("model_path"))
         self.logger.info(f"Loading vLLM model: {model_name}")
+        # Mirror the env-var seed override from LlamaCppBackend so the same
+        # determinism-run harness works for either backend.
+        seed_override = os.environ.get("HAMOJO_LLM_SEED_OVERRIDE")
+        if seed_override is not None:
+            try:
+                seed = int(seed_override)
+                self.logger.info(
+                    f"vLLM seed overridden by HAMOJO_LLM_SEED_OVERRIDE: "
+                    f"{seed} (cfg seed was {cfg.get('seed', 42)})"
+                )
+            except ValueError:
+                seed = cfg.get("seed", 42)
+        else:
+            seed = cfg.get("seed", 42)
         self._model = LLM(
             model=model_name,
             max_model_len=cfg.get("context_length", 8192),
-            seed=cfg.get("seed", 42),
+            seed=seed,
         )
 
     def generate(self, prompt: str, cfg: dict) -> str:

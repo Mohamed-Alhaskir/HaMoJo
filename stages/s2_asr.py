@@ -6,6 +6,7 @@ Stage 2: Automatic Speech Recognition & Speaker Diarization
   which uses: Demucs source separation → Whisper + CTC alignment →
               NeMo TitaNet speaker embeddings → word-level speaker assignment
 - Parses whisper-diarization output back into pipeline transcript format
+- Makes the clinician SPEAKER_00 (utils/speaker_roles.py)
 - Outputs diarized transcript with original timestamps
 
 Config:
@@ -27,7 +28,9 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from stages import STAGE_OUTPUT_DIRS
 from stages.base import BaseStage
+from utils.speaker_roles import assign_clinician_role
 
 
 class ASRStage(BaseStage):
@@ -38,13 +41,13 @@ class ASRStage(BaseStage):
     # ------------------------------------------------------------------
     def run(self, ctx: dict) -> dict:
         cfg = self._get_stage_config("asr")
-        output_dir = Path(ctx["output_base"]) / "02_asr"
+        output_dir = Path(ctx["output_base"]) / STAGE_OUTPUT_DIRS["asr"]
         output_dir.mkdir(parents=True, exist_ok=True)
 
         # ------------------------------------------------------------------
         # Read conversation window from inventory (from disk = source of truth)
         # ------------------------------------------------------------------
-        inventory_path = Path(ctx["output_base"]) / "01_ingest" / "inventory.json"
+        inventory_path = Path(ctx["output_base"]) / STAGE_OUTPUT_DIRS["ingest"] / "inventory.json"
         if inventory_path.exists():
             with open(inventory_path) as f:
                 inventory = json.load(f)
@@ -98,6 +101,24 @@ class ASRStage(BaseStage):
             transcript = self._transcribe_only(audio_for_asr, cfg)
             for seg in transcript:
                 seg["speaker"] = "UNKNOWN"
+
+        # ------------------------------------------------------------------
+        # Speaker roles: make SPEAKER_00 the clinician before anything
+        # downstream (features, prompts, validators) reads the labels
+        # ------------------------------------------------------------------
+        transcript, roles = assign_clinician_role(transcript)
+        with open(output_dir / "speaker_roles.json", "w", encoding="utf-8") as f:
+            json.dump(roles, f, indent=2, ensure_ascii=False)
+        if roles["relabelled"]:
+            self.logger.warning(
+                f"[ASR] Clinician was diarized as {roles['clinician_original_label']} "
+                f"— labels swapped so the clinician is SPEAKER_00 ({roles['reason']})"
+            )
+        if roles["confidence"] == "uncertain":
+            ctx.setdefault("stage_warnings", {}).setdefault("asr", []).append(
+                f"speaker roles uncertain: {roles['reason']} — check by hand"
+            )
+        ctx["artifacts"]["speaker_roles"] = roles
 
         # ------------------------------------------------------------------
         # Save outputs

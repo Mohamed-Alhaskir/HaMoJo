@@ -19,6 +19,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from stages import STAGE_OUTPUT_DIRS
 from stages.base import BaseStage
 from utils.artifact_io import save_artifact
 from utils.scenario_map import resolve_scenario_id
@@ -30,7 +31,7 @@ class DataIngestionStage(BaseStage):
     def run(self, ctx: dict) -> dict:
         cfg = self._get_stage_config("ingest")
         input_dir = Path(ctx["input_path"])
-        output_dir = Path(ctx["output_base"]) / "01_ingest"
+        output_dir = Path(ctx["output_base"]) / STAGE_OUTPUT_DIRS["ingest"]
         output_dir.mkdir(parents=True, exist_ok=True)
 
         self.logger.info(f"Scanning input directory: {input_dir}")

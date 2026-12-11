@@ -10,7 +10,6 @@ Only computes features relevant to LUCAS non-verbal assessment items:
      D1 — Eye-contact
      D2 — Positioning
      D3 — Posture
-     D4 — Facial expressions
      D5 — Gestures & mannerisms
 
   I) Professional behaviour (demeanour cues observable from video)
@@ -29,14 +28,11 @@ Principles:
 2. DISTRIBUTION-BASED REPORTING — Reports continuous distributions
    (mean, SD, percentiles) instead of binary classifications.
 
-3. VALIDATED EXPRESSION FEATURES — Facial expressions use MediaPipe
-   blendshape coefficients rather than ad-hoc landmark-distance heuristics.
-
-4. TEMPORAL PATTERN ANALYSIS — Fidgeting detected via autocorrelation /
+3. TEMPORAL PATTERN ANALYSIS — Fidgeting detected via autocorrelation /
    periodicity analysis distinguishing repetitive nervous movements from
    natural movement variety.
 
-5. RELIABILITY INDICATORS — Every metric includes a confidence /
+4. RELIABILITY INDICATORS — Every metric includes a confidence /
    reliability score so downstream LLM scoring can weight unreliable
    measurements appropriately.
 
@@ -77,6 +73,7 @@ import json, math, os, urllib.request
 from pathlib import Path
 from typing import Optional, Dict, List, Any, Tuple
 import numpy as np
+from stages import STAGE_OUTPUT_DIRS
 from stages.base import BaseStage
 from utils.json_utils import JSONEncoder
 
@@ -174,10 +171,6 @@ ARM_OPENNESS_MAX = 3.0
 ARM_CROSSED_DEV         = -1.0
 ARM_CROSSED_DEV_WARN    = -0.5
 ARM_CROSSED_ABS         = 0.5
-
-MIN_DOMAIN_SD = {
-    "smile": 0.005,
-}
 
 # ---------------------------------------------------------------------------
 # Horizon line estimation constants (D2 positioning)
@@ -615,25 +608,6 @@ class PersonBaseline:
         self.arm_valid = len(arm_open) >= self.MIN_CALIBRATION_FRAMES
         self.baseline_arm_openness = float(np.mean(arm_open)) if self.arm_valid else 0.8
 
-        # ── Smile baseline ──
-        smiles = [
-            f["facial_expression"]["blendshape_smile"]
-            for f in calibration_frames
-            if f.get("facial_expression") and f["facial_expression"].get("blendshape_smile") is not None
-        ]
-        self.expression_valid = len(smiles) >= self.MIN_CALIBRATION_FRAMES
-        if self.expression_valid:
-            self.baseline_smile = float(np.mean(smiles))
-            smile_sd = float(np.std(smiles))
-            if smile_sd < MIN_DOMAIN_SD["smile"]:
-                self.expression_valid  = False
-                self.baseline_smile_std = 1.0
-            else:
-                self.baseline_smile_std = smile_sd
-        else:
-            self.baseline_smile     = 0.0
-            self.baseline_smile_std = 1.0
-
         # ── Eye level baseline (supplementary for horizon elevation) ──
         eye_ys = [
             f["positioning_and_posture"]["eye_level_y"]
@@ -647,10 +621,8 @@ class PersonBaseline:
         self.calibration_quality = {
             "total_calibration_frames": len(calibration_frames),
             "posture_arm_frames":        len(arm_open),
-            "expression_frames":         len(smiles),
             "eye_level_y_frames":        len(eye_ys),
             "arm_baseline_valid":        self.arm_valid,
-            "expression_baseline_valid": self.expression_valid,
             "eye_y_baseline_valid":      self.eye_y_valid,
             "minimum_required":          self.MIN_CALIBRATION_FRAMES,
         }
@@ -658,13 +630,6 @@ class PersonBaseline:
     def posture_deviation(self, arm_openness: float) -> Optional[Dict[str, Any]]:
         arm_dev = (arm_openness - self.baseline_arm_openness) if (self.arm_valid and arm_openness is not None) else None
         return {"arm_openness_deviation": round(arm_dev, 3) if arm_dev is not None else None}
-
-    def expression_deviation(self, smile: float) -> Optional[Dict[str, float]]:
-        if not self.expression_valid:
-            return None
-        smile_dev = smile - self.baseline_smile
-        smile_z   = smile_dev / self.baseline_smile_std if self.baseline_smile_std > 0 else 0
-        return {"smile_deviation": round(smile_dev, 3), "smile_z_score": round(smile_z, 2)}
 
     def eye_level_deviation(self, eye_level_y: float) -> Optional[Dict[str, Any]]:
         if not self.eye_y_valid or self.baseline_eye_y is None:
@@ -681,10 +646,6 @@ class PersonBaseline:
             "posture": {
                 "arm_valid":            self.arm_valid,
                 "resting_arm_openness": round(self.baseline_arm_openness, 3) if self.arm_valid else None,
-            },
-            "expression": {
-                "valid":         self.expression_valid,
-                "resting_smile": round(self.baseline_smile, 4),
             },
             "positioning": {
                 "eye_y_valid":                self.eye_y_valid,
@@ -733,7 +694,7 @@ class VideoAnalysisStage(BaseStage):
     # ═══════════════════════════════════════════════════════════════════════
     def run(self, ctx):
         cfg = self._get_stage_config("video_analysis")
-        output_dir = Path(ctx["output_base"]) / "04_video_analysis"
+        output_dir = Path(ctx["output_base"]) / STAGE_OUTPUT_DIRS["video_analysis"]
         output_dir.mkdir(parents=True, exist_ok=True)
 
         if not cfg.get("enabled", False):
@@ -997,6 +958,7 @@ class VideoAnalysisStage(BaseStage):
             base_options=BaseOptions(model_asset_path=face_model_path),
             running_mode=VisionRunningMode.IMAGE,
             num_faces=1,
+            # Scores are not used; kept on so face landmarks stay exactly as in v1.0.
             output_face_blendshapes=True,
             min_face_detection_confidence=det_conf,
             min_face_presence_confidence=trk_conf,
@@ -1159,13 +1121,6 @@ class VideoAnalysisStage(BaseStage):
                                 )
                             else:
                                 face_landmarks = raw_face_landmarks
-
-                        blendshapes = None
-                        if face_result.face_blendshapes and len(face_result.face_blendshapes) > 0:
-                            blendshapes = {
-                                bs.category_name: round(bs.score, 4)
-                                for bs in face_result.face_blendshapes[0]
-                            }
 
                         pose_landmarks = (
                             pose_result.pose_landmarks[0]

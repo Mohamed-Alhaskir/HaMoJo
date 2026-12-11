@@ -5,7 +5,7 @@ Generic instrument loop driven by the ``scenarios`` block in
 ``session_overview.json`` (project root).
 
 Every scenario defines a list of instruments:
-  "Diabetes":      ["SPIKES", "LUCAS", "Diabetes_CC"]
+  "Diabetes":      ["LUCAS", "SPIKES", "Diabetes_CC"]
   "LP_Aufklaerung":["LUCAS", "GSLP", "LP_Aufklaerung"]
   "Bauchschmerzen":["LUCAS"]
 
@@ -13,13 +13,16 @@ For each instrument:
   scorer = InstrumentScorer(f"instruments/{inst_id}.json", backend, cfg)
   results[inst_id] = scorer.score(context)
 
-SPIKES runs first (when present) so its output is available as spikes_annotation
-for the LUCAS pass that scores empathy/responsiveness items F and G.
+Instruments are scored independently: no instrument requests the SPIKES result
+(context_requirements.spikes_annotation), so the order does not feed one
+instrument's output into another's prompt. The SPIKES result is stored as
+spikes_annotation in analysis.json for the report and the analysis scripts.
 """
 
 import json
 from pathlib import Path
 
+from stages import STAGE_OUTPUT_DIRS
 from stages.base import BaseStage
 from utils.scorers.instrument_scorer import InstrumentScorer
 from utils.llm_backends import get_llm_backend, LLMBackend
@@ -67,7 +70,7 @@ class LLMAnalysisStage(BaseStage):
 
     def run(self, ctx: dict) -> dict:
         cfg = self._get_stage_config("llm")
-        output_dir = Path(ctx["output_base"]) / "05_analysis"
+        output_dir = Path(ctx["output_base"]) / STAGE_OUTPUT_DIRS["analysis"]
         output_dir.mkdir(parents=True, exist_ok=True)
 
         # ── 1. Resolve scenario ────────────────────────────────────────────
@@ -120,7 +123,6 @@ class LLMAnalysisStage(BaseStage):
         self.logger.info(
             f"Context assembled: "
             f"{len(context['diarized_transcript'])} transcript segments, "
-            f"{context['verbal_features']['summary'].get('total_turns', '?')} turns, "
             f"video_nvb={'present' if context.get('video_nvb') else 'absent'}"
         )
         context_path = output_dir / "assembled_context.json"
@@ -181,6 +183,26 @@ class LLMAnalysisStage(BaseStage):
             "results": results,
         }
 
+        # Surface any instrument that did not produce all of its items so the
+        # caller can mark the stage non-OK instead of pretending it succeeded.
+        incomplete = {}
+        for inst_id, res in results.items():
+            if not isinstance(res, dict):
+                continue
+            if res.get("error"):
+                incomplete[inst_id] = {"error": res["error"]}
+            elif res.get("incomplete_passes"):
+                incomplete[inst_id] = {
+                    "incomplete_passes": res["incomplete_passes"],
+                    "missing_item_ids": res.get("missing_item_ids", []),
+                }
+        if incomplete:
+            analysis["incomplete"] = incomplete
+            self.logger.warning(f"Analysis incomplete — {incomplete}")
+            ctx.setdefault("stage_warnings", {}).setdefault(
+                "analysis", []
+            ).append(f"incomplete instrument scoring: {incomplete}")
+
         # Backward-compatible flattened fields for downstream scripts
         if "LUCAS" in results:
             lucas = results["LUCAS"]
@@ -218,8 +240,26 @@ class LLMAnalysisStage(BaseStage):
                 cc_items.extend(cr.get("items", []))
                 cc_raw += cr.get("summary", {}).get("raw_score", 0)
                 cc_max += cr.get("summary", {}).get("max_possible_score", 0)
+            # Order checks (GSLP pass 6) score no items; keep them for the report.
+            sequence_checks = {
+                cid: {"sequence_correct": results[cid].get("sequence_correct"),
+                      "sequence_note": results[cid].get("sequence_note", "")}
+                for cid in cc_instruments if "sequence_correct" in results[cid]
+            }
+            # Per-instrument totals so the report can show each checklist on its own.
+            by_instrument = {
+                cid: {"name": results[cid].get("instrument_name", cid),
+                      "item_ids": [it.get("id") for it in results[cid].get("items", [])],
+                      **{k: results[cid].get("summary", {}).get(k)
+                         for k in ("raw_score", "max_possible_score", "normalised_score_pct")}}
+                for cid in cc_instruments if "items" in results[cid]
+            }
             analysis["clinical_content"] = {
                 "items": cc_items,
+                "sequence_checks": sequence_checks,
+                "by_instrument": by_instrument,
+                "critical_misses": [m for cid in cc_instruments
+                                    for m in results[cid].get("critical_misses", [])],
                 "raw_score": cc_raw,
                 "max_possible_score": cc_max,
                 "normalised_score_pct": (
@@ -231,6 +271,27 @@ class LLMAnalysisStage(BaseStage):
         save_artifact(
             analysis, analysis_path,
             description="analysis", logger_instance=self.logger
+        )
+
+        # Flat per-LLM-call telemetry for Block 3 (runtime + tokens) and
+        # Block 4 (parse-failure rate). One JSON object per line; each row
+        # already carries instrument / pass / attempt / elapsed_s /
+        # prompt_tokens / generated_tokens / reasoning_tokens / parse_ok
+        # (the last set by InstrumentScorer at every parse site).
+        telemetry_path = output_dir / "pass_telemetry.jsonl"
+        session_id = ctx.get("session_id", "")
+        n_rows = 0
+        with open(telemetry_path, "w", encoding="utf-8") as fh:
+            for inst_id, res in results.items():
+                if not isinstance(res, dict):
+                    continue
+                for row in res.get("pass_telemetry", []) or []:
+                    rec = {"session_id": session_id, **row}
+                    rec.setdefault("instrument", inst_id)
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    n_rows += 1
+        self.logger.info(
+            f"pass_telemetry: wrote {n_rows} rows → {telemetry_path}"
         )
 
         ctx["artifacts"].update({
@@ -263,13 +324,7 @@ class LLMAnalysisStage(BaseStage):
                 }
                 for seg in transcript
             ],
-            "verbal_features": {
-                "summary": verbal["summary"],
-                "pause_details": verbal["pauses"][:10],
-                "interruption_details": verbal["interruptions"][:10],
-            },
-            "conversation_phases": features.get("phases", []),
-            "patient_vitals": features.get("vitals"),
+            "verbal_features": {"summary": verbal["summary"]},
         }
 
         video_features = self._resolve_artifact(

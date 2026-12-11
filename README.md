@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.11-blue?logo=python" alt="Python 3.11"/>
-  <img src="https://img.shields.io/badge/Pipeline-v1.0.0-green" alt="Pipeline v1.0.0"/>
+  <img src="https://img.shields.io/badge/Pipeline-v1.0.1-green" alt="Pipeline v1.0.1"/>
   <img src="https://img.shields.io/badge/Ethics-S--44%2F2025-orange" alt="Ethics S-44/2025"/>
   <img src="https://img.shields.io/badge/Language-German-lightgrey" alt="Language: German"/>
   <img src="https://img.shields.io/badge/Inference-Local%20LLM-purple" alt="Local LLM"/>
@@ -78,7 +78,7 @@ INPUT: data/raw/session_XXX/recording.mp4
           ┌──────────────▼──────────────┐
           │  03 · FEATURE EXTRACTION     │
           │  Turn-taking · Pauses        │
-          │  Phase segmentation          │
+          │  Speaking share (LUCAS H)    │
           └──────────────┬──────────────┘
                          │
           ┌──────────────▼──────────────┐
@@ -93,11 +93,6 @@ INPUT: data/raw/session_XXX/recording.mp4
           │  LUCAS  (7 passes, all)      │
           │  SPIKES (16 passes, Diabetes)│
           │  Clinical content (per-scen.)│
-          └──────────────┬──────────────┘
-                         │
-          ┌──────────────▼──────────────┐
-          │  06 · TRANSLATION (optional) │
-          │  Disabled by default         │
           └──────────────┬──────────────┘
                          │
           ┌──────────────▼──────────────┐
@@ -291,7 +286,7 @@ data/reports/session_001/
 │   └── transcript.txt                   # Human-readable [MM:SS → MM:SS] SPEAKER: text
 │
 ├── 03_features/
-│   └── features.json                    # Turn-taking, pauses, phases, response latencies
+│   └── features.json                    # Speaking share, turns, pause/interruption counts
 │
 ├── 04_video_analysis/
 │   ├── video_features.json              # D1–D3 NVB metrics with reliability ratings
@@ -388,7 +383,6 @@ paed-sim-pipeline/
 │   ├── s3_features.py               # Verbal interaction features
 │   ├── s4_video_analysis.py         # MediaPipe NVB: gaze (D1), positioning (D2), posture (D3)
 │   ├── s5_analysis.py               # LLM analysis orchestrator (LUCAS + SPIKES + clinical)
-│   ├── s6_translate.py              # Optional translation pass
 │   └── s7_report.py                 # HTML/PDF/JSON report generation
 │
 ├── instruments/                     # Assessment instrument definitions

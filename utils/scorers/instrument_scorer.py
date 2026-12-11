@@ -20,6 +20,7 @@ Pass types:
 import json
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,50 @@ from utils.json_utils import repair_unescaped_quotes
 
 _ROOT = Path(__file__).parent.parent.parent
 _TEMPLATES_DIR = _ROOT / "templates" / "instruments"
+
+
+def _iter_top_level_json(text: str) -> list[str]:
+    """Return every balanced top-level {…} or […] substring in order.
+
+    Brace counting is string-aware so a literal `{` inside a JSON string
+    doesn't change depth.  Used to find the LAST top-level object in a
+    response that mixes thinking-text preamble (or example JSON) with
+    the final answer.
+    """
+    spans: list[str] = []
+    depth = 0
+    start = -1
+    in_string = False
+    escape_next = False
+    opener = ""
+    for i, ch in enumerate(text):
+        if escape_next:
+            escape_next = False
+            continue
+        if ch == "\\" and in_string:
+            escape_next = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        if ch in "{[":
+            if depth == 0:
+                start = i
+                opener = ch
+            depth += 1
+        elif ch in "}]":
+            if depth == 0:
+                continue
+            depth -= 1
+            if depth == 0 and start != -1:
+                close_expected = "}" if opener == "{" else "]"
+                if ch == close_expected:
+                    spans.append(text[start:i + 1])
+                start = -1
+                opener = ""
+    return spans
 
 
 def _close_truncated_json(text: str) -> str:
@@ -75,6 +120,191 @@ def _close_truncated_json(text: str) -> str:
         suffix += ']' if opener == '[' else '}'
 
     return text + suffix
+
+
+_REASONING_CLOSE_TAGS = ("</think>", "[/THINK]", "</thinking>", "</reasoning>")
+
+
+def _strip_reasoning_block(text: str) -> str:
+    """Drop a leading chain-of-thought trace if the model closed one.
+
+    Reasoning models (Qwen3 thinking-mode, Magistral, ...) emit a long
+    reasoning trace, usually wrapped in ``<think>...</think>`` (Qwen) or
+    ``[THINK]...[/THINK]`` (Mistral).  llama.cpp's chat template frequently
+    swallows the *opening* tag, so the response we get back is
+    ``<reasoning prose>\n</think>\n<final answer>``.  The reasoning prose is
+    full of brackets, quotes, pseudo-JSON drafts and timestamp tokens like
+    ``[03:31]`` that desync the balanced-span / string-aware JSON extractors,
+    which is why an otherwise-valid final answer can fail to parse.  Anything
+    up to and including the LAST close tag is therefore discarded.
+    """
+    if not text:
+        return text
+    low = text.lower()
+    best, best_len = -1, 0
+    for tag in _REASONING_CLOSE_TAGS:
+        i = low.rfind(tag.lower())
+        if i > best:
+            best, best_len = i, len(tag)
+    if best == -1:
+        return text
+    return text[best + best_len:].strip()
+
+
+def _last_json_span_start(text: str) -> int | None:
+    """Start position of the last balanced top-level ``{…}`` / ``[…]`` span.
+
+    Mirrors :func:`_iter_top_level_json`'s string-aware brace counter but
+    returns only the start index of the final balanced span (or ``None`` if
+    none exists). Used by :func:`_extract_reasoning_prefix` to find where the
+    model's final JSON answer begins when no boundary tag is present.
+    """
+    last_start: int | None = None
+    depth = 0
+    start = -1
+    in_string = False
+    escape_next = False
+    opener = ""
+    for i, ch in enumerate(text):
+        if escape_next:
+            escape_next = False
+            continue
+        if ch == "\\" and in_string:
+            escape_next = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        if ch in "{[":
+            if depth == 0:
+                start = i
+                opener = ch
+            depth += 1
+        elif ch in "}]":
+            if depth == 0:
+                continue
+            depth -= 1
+            if depth == 0 and start != -1:
+                if ch == ("}" if opener == "{" else "]"):
+                    last_start = start
+                start = -1
+                opener = ""
+    return last_start
+
+
+def _extract_reasoning_prefix(raw: str) -> str:
+    """Return the reasoning-trace portion of an LLM response, or ``''``.
+
+    Reasoning models put their chain-of-thought before the JSON answer in one
+    of two shapes:
+
+    1. Tagged — wrapped in ``<think>…</think>``, ``[THINK]…[/THINK]``,
+       ``<thinking>…</thinking>``, or ``<reasoning>…</reasoning>``. Common
+       for Qwen3 thinking-mode. The reasoning text runs from the start of
+       the response up to and including the LAST close tag.
+
+    2. Untagged — free-text reasoning followed directly by the JSON answer
+       with no close tag. Observed for Magistral under recent Mistral
+       chat-template revisions, where the boundary is stripped from the
+       visible response by the template itself.
+
+    Strategy: tag-based extractor first; on miss, locate the last balanced
+    top-level JSON span (matching what :meth:`InstrumentScorer._parse_response`
+    actually parses as the answer) and treat everything before its start as
+    the reasoning prefix. For non-reasoning models that emit JSON immediately,
+    the JSON span starts at position ~0 so the returned prefix is empty,
+    tokenising to ≈0 — preserving the original ``reasoning_tokens = 0`` for
+    non-reasoning cells.
+    """
+    if not raw:
+        return ""
+    text = raw.strip()
+    # Strip markdown fences so a "```json\n{...}\n```" wrapper isn't counted
+    # as reasoning content.
+    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.MULTILINE)
+    text = re.sub(r"\s*```$", "", text, flags=re.MULTILINE)
+
+    # 1) tagged reasoning
+    low = text.lower()
+    best, best_len = -1, 0
+    for tag in _REASONING_CLOSE_TAGS:
+        i = low.rfind(tag.lower())
+        if i > best:
+            best, best_len = i, len(tag)
+    if best != -1:
+        return text[: best + best_len]
+
+    # 2) untagged — prefix-before-last-JSON-span
+    js_start = _last_json_span_start(text)
+    if js_start is None or js_start <= 0:
+        return ""
+    return text[:js_start]
+
+
+def _parse_json_object(text: str) -> dict | None:
+    """Best-effort extraction of a single JSON object from an LLM response.
+
+    Mirrors the robustness of :meth:`InstrumentScorer._parse_response`
+    (strips ``` fences and ``\'`` escapes, tolerates a ``<think>`` /
+    reasoning preamble that itself may contain example JSON, closes a
+    truncated tail, falls back to ``json-repair``) but returns the *object*
+    rather than an ``items`` list.  Used by the aggregation pass
+    (LUCAS pass 7 → ``overall_summary``) and the sequence-check pass
+    (SPIKES pass 7), whose responses are a flat ``{...}``.
+    """
+    if not text:
+        return None
+    cleaned = _strip_reasoning_block(text.strip())
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"\s*```$", "", cleaned, flags=re.MULTILINE)
+    cleaned = cleaned.replace("\\'", "'")
+
+    # 1. direct parse
+    try:
+        obj = json.loads(cleaned)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+
+    # 2. LAST balanced top-level {...} — reasoning models emit the real
+    #    answer last, after a <think> block that may contain example JSON.
+    def _scan(s: str) -> dict | None:
+        for candidate in reversed(_iter_top_level_json(s)):
+            try:
+                obj = json.loads(candidate)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                return obj
+        return None
+
+    hit = _scan(cleaned)
+    if hit is not None:
+        return hit
+
+    # 3. close a truncated tail, then retry the balanced-span scan
+    closed = _close_truncated_json(cleaned)
+    if closed != cleaned:
+        hit = _scan(closed)
+        if hit is not None:
+            return hit
+
+    # 4. json-repair as a last resort
+    try:
+        repaired = repair_json(cleaned, return_objects=True)
+        if isinstance(repaired, dict):
+            return repaired
+        if isinstance(repaired, list):
+            for el in reversed(repaired):
+                if isinstance(el, dict):
+                    return el
+    except Exception:
+        pass
+
+    return None
 
 
 def _extract_partial_items(text: str) -> list[dict]:
@@ -191,6 +421,27 @@ def _format_full_transcript(diarized_transcript: list) -> str:
     return "\n".join(lines)
 
 
+_ELEMENT_STATE = re.compile(r"\((i|ii|iii|iv)\)\s*:?\s*\[?\s*(vorhanden|fehlend)", re.IGNORECASE)
+
+
+def _element_states(justification: str) -> dict[str, str]:
+    """Element states from 'Elemente: (i) vorhanden (ii) fehlend …'; the first mention of each counts."""
+    states: dict[str, str] = {}
+    for element, state in _ELEMENT_STATE.findall(justification or ""):
+        states.setdefault(element.lower(), state.lower())
+    return states
+
+
+def _lift_allowed(justification: str, rule: dict) -> bool:
+    """True if the checked element was rated 'fehlend' and finding it would satisfy the target level."""
+    states = _element_states(justification)
+    element = rule["element"]
+    if states.get(element) != "fehlend":
+        return False
+    present = {e for e, s in states.items() if s == "vorhanden"} | {element}
+    return set(rule.get("required_elements", [])) <= present and len(present) >= rule.get("min_elements_present", 0)
+
+
 def _format_video_summary(video_features: dict) -> str:
     if not video_features:
         return "Keine Videodaten verfuegbar."
@@ -299,6 +550,50 @@ class InstrumentScorer:
             keep_trailing_newline=True,
             undefined=StrictUndefined,
         )
+        # Per-call telemetry captured by _generate_with_telemetry and surfaced
+        # via result["pass_telemetry"] for Block 3 (runtime + tokens).
+        self._telemetry: list[dict] = []
+
+    # ── telemetry helper ──────────────────────────────────────────────────────
+
+    def _generate_with_telemetry(self, prompt: str, pass_cfg: dict,
+                                 pass_id: str, attempt: int | None = None) -> str:
+        """Call ``self.backend.generate`` and record timing + token usage.
+
+        Appends to ``self._telemetry`` and returns the backend's raw response
+        text (so call sites can replace ``self.backend.generate(...)`` with
+        ``self._generate_with_telemetry(...)`` without further changes).
+        """
+        instr_id = (self.instrument or {}).get("id", "instrument")
+        t0 = time.monotonic()
+        raw = self.backend.generate(prompt, pass_cfg)
+        elapsed_s = time.monotonic() - t0
+        usage = dict(getattr(self.backend, "last_usage", None) or {})
+        # Tokens used by the model's internal reasoning trace.
+        # Two-stage detection via _extract_reasoning_prefix: first look for
+        # a close tag (</think>, [/THINK], etc.) — this catches Qwen3 thinking-
+        # mode; if no tag is present, fall back to "tokens before the last
+        # balanced JSON span", which catches Magistral whose chat template
+        # strips the boundary tag from the visible response. Non-reasoning
+        # models that emit JSON immediately produce an empty prefix → 0 tokens.
+        n_reasoning: int | None = 0
+        if isinstance(raw, str) and raw:
+            try:
+                prefix = _extract_reasoning_prefix(raw)
+                if prefix:
+                    n_reasoning = self.backend.count_tokens(prefix)
+            except Exception:
+                n_reasoning = None
+        self._telemetry.append({
+            "instrument": instr_id,
+            "pass": pass_id,
+            "attempt": attempt,
+            "elapsed_s": round(float(elapsed_s), 4),
+            "prompt_tokens": usage.get("prompt_tokens"),
+            "generated_tokens": usage.get("completion_tokens"),
+            "reasoning_tokens": n_reasoning,
+        })
+        return raw
 
     # ── public ────────────────────────────────────────────────────────────────
 
@@ -308,7 +603,7 @@ class InstrumentScorer:
 
         context keys used:
             diarized_transcript, verbal_features, video_nvb,
-            conversation_phases, spikes_annotation (optional)
+            spikes_annotation (optional)
         """
         instr = self.instrument
         diarized = context.get("diarized_transcript", [])
@@ -331,7 +626,12 @@ class InstrumentScorer:
         }
 
         all_items: list[dict] = []
+        accepted_ids: set[str] = set()
         overall_note = ""
+        # Passes that did not yield all of their items even after retries.
+        # Surfaced on the result so the caller (and pipeline_meta) can tell a
+        # partial run from a clean one instead of silently dropping items.
+        incomplete_passes: list[dict] = []
 
         for pass_def in instr.get("passes", []):
             pass_type = pass_def.get("type", "standard")
@@ -386,8 +686,10 @@ class InstrumentScorer:
                     parsed_items = None
 
                     for attempt in range(1, max_attempts + 1):
-                        raw = self.backend.generate(prompt, pass_cfg)
+                        raw = self._generate_with_telemetry(prompt, pass_cfg, pass_def["id"], attempt)
                         parsed_items = self._parse_response(raw)
+                        if self._telemetry:
+                            self._telemetry[-1]["parse_ok"] = parsed_items is not None
 
                         if parsed_items is None:
                             self.logger.warning(
@@ -404,18 +706,14 @@ class InstrumentScorer:
                                 f"Pass {pass_def['id']}: parse failed after "
                                 f"{max_attempts} attempts, skipping"
                             )
-                            try:
-                                debug_path = (
-                                    _ROOT / "data" / "debug"
-                                    / f"{instr['id']}_{pass_def['id']}_raw.txt"
-                                )
-                                debug_path.parent.mkdir(parents=True, exist_ok=True)
-                                debug_path.write_text(raw, encoding="utf-8")
-                                self.logger.info(
-                                    f"Raw output saved to {debug_path}"
-                                )
-                            except Exception:
-                                pass
+                            self._save_raw_debug(
+                                instr["id"], pass_def["id"], raw
+                            )
+                            incomplete_passes.append({
+                                "pass_id": pass_def["id"],
+                                "item_ids": sorted(expected_ids),
+                                "reason": "parse_failed",
+                            })
                             break
 
                         # Check if all expected items were recovered
@@ -436,6 +734,14 @@ class InstrumentScorer:
                                 f"Pass {pass_def['id']}: still missing {missing} "
                                 f"after {max_attempts} attempts, using partial result"
                             )
+                            self._save_raw_debug(
+                                instr["id"], pass_def["id"], raw
+                            )
+                            incomplete_passes.append({
+                                "pass_id": pass_def["id"],
+                                "item_ids": sorted(missing),
+                                "reason": "partial",
+                            })
                         break
 
                     if parsed_items is None:
@@ -445,6 +751,17 @@ class InstrumentScorer:
                         item_id = item.get("id") or item.get("item")
                         if not item_id:
                             continue
+                        # An item answered in a foreign pass or twice would be summed twice.
+                        if item_id not in expected_ids or item_id in accepted_ids:
+                            self.logger.warning(
+                                f"Pass {pass_def['id']}: ignored item {item_id} "
+                                f"(not part of this pass, or already scored)"
+                            )
+                            continue
+                        accepted_ids.add(item_id)
+                        rating = item.get("rating")
+                        if isinstance(rating, str) and rating.strip().isdigit():
+                            item["rating"] = int(rating)   # some answer formats quote the rating
                         item_def = item_defs.get(item_id, {})
                         validated = self._validate_item(
                             item, context, item_def
@@ -456,9 +773,23 @@ class InstrumentScorer:
                     f"Pass {pass_def.get('id', '?')} failed: {e}", exc_info=True
                 )
 
-        return self._compute_result(all_items, instr, overall_note)
+        return self._compute_result(
+            all_items, instr, overall_note, incomplete_passes
+        )
 
     # ── private ───────────────────────────────────────────────────────────────
+
+    def _save_raw_debug(self, instr_id: str, pass_id: str, raw: str) -> None:
+        """Dump a raw LLM response that could not be parsed, for debugging."""
+        try:
+            debug_path = (
+                _ROOT / "data" / "debug" / f"{instr_id}_{pass_id}_raw.txt"
+            )
+            debug_path.parent.mkdir(parents=True, exist_ok=True)
+            debug_path.write_text(raw or "", encoding="utf-8")
+            self.logger.info(f"Raw output saved to {debug_path}")
+        except Exception:
+            pass
 
     def _load_instrument(self, path: Path) -> dict:
         if not path.is_absolute():
@@ -706,7 +1037,11 @@ class InstrumentScorer:
 
     def _parse_response(self, raw: str) -> list[dict] | None:
         """Parse LLM JSON response; returns items list or None on failure."""
-        text = raw.strip()
+        # Reasoning models prepend a long <think>…</think> / [THINK]…[/THINK]
+        # trace; its prose (brackets, quotes, pseudo-JSON drafts, [MM:SS]
+        # tokens) desyncs the balanced-span / string-aware extractors below,
+        # so drop everything up to and including the close tag first.
+        text = _strip_reasoning_block(raw.strip())
         text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.MULTILINE)
         text = re.sub(r"\s*```$", "", text, flags=re.MULTILINE)
         # Remove invalid JSON escape sequences: \' → ' (single quotes never need escaping in JSON)
@@ -725,6 +1060,18 @@ class InstrumentScorer:
             pass
 
         # Try brace extract
+        # Try the LAST balanced top-level JSON span first.  Thinking-model
+        # outputs often contain example JSON inside a <think> block before
+        # the actual final answer; the last balanced {…} is what matters.
+        if parsed is None:
+            for candidate in reversed(_iter_top_level_json(text)):
+                try:
+                    parsed = json.loads(candidate)
+                    break
+                except json.JSONDecodeError:
+                    continue
+
+        # Legacy brace extract — fallback when iter_top_level_json misses.
         if parsed is None:
             start = text.find("{")
             end = text.rfind("}")
@@ -766,6 +1113,7 @@ class InstrumentScorer:
                 )
                 return partial
             # Final attempt: close truncated text then extract partial items
+            closed = _close_truncated_json(text)
             if closed != text:
                 partial_closed = _extract_partial_items(closed)
                 if partial_closed:
@@ -776,12 +1124,22 @@ class InstrumentScorer:
                     return partial_closed
             return None
 
-        # Extract items list
+        # Extract items list. Filter to dicts only — json-repair sometimes
+        # returns mixed shapes (ints, list-of-list) when recovering truncated
+        # output, and the caller expects list[dict].
         if isinstance(parsed, list):
-            return parsed
-        if "items" in parsed:
-            return parsed["items"]
-        return None
+            items = parsed
+        elif isinstance(parsed, dict) and "items" in parsed:
+            items = parsed["items"]
+        else:
+            return None
+        flat: list[dict] = []
+        for el in items:
+            if isinstance(el, dict):
+                flat.append(el)
+            elif isinstance(el, list):
+                flat.extend(x for x in el if isinstance(x, dict))
+        return flat or None
 
     def _validate_item(
         self,
@@ -808,6 +1166,9 @@ class InstrumentScorer:
                         break
                 if value is None:
                     continue
+                if rule.get("as_shown_percent"):
+                    # The prompt shows round(value * 100) %; compare that, not the raw rate.
+                    value = round(value * 100) / 100
                 op = rule.get("operator", "<")
                 threshold = rule.get("threshold", 0.75)
                 blocked_score = rule.get("blocked_score")
@@ -925,14 +1286,7 @@ class InstrumentScorer:
             elif rule_type == "llm_medical_reason_check":
                 blocked_score = rule.get("blocked_score")
                 forced_score = rule.get("forced_score")
-                justification_pattern = rule.get(
-                    "justification_pattern", "(iv) fehlend"
-                )
-                if (
-                    rating == blocked_score
-                    and justification_pattern
-                    in item.get("justification", "")
-                ):
+                if rating == blocked_score and _lift_allowed(item.get("justification", ""), rule):
                     speaker = rule.get("speaker", "SPEAKER_00")
                     max_seconds = rule.get("max_seconds", 120)
                     diarized = context.get("diarized_transcript", [])
@@ -966,9 +1320,11 @@ class InstrumentScorer:
                             **self.cfg,
                             "max_tokens": 200,
                         }
-                        raw_resp = self.backend.generate(
-                            check_prompt, check_cfg
+                        raw_resp = self._generate_with_telemetry(
+                            check_prompt, check_cfg, "validator_check"
                         )
+                        if self._telemetry:
+                            self._telemetry[-1]["parse_ok"] = False
                         # Parse JSON response
                         resp_text = raw_resp.strip()
                         resp_text = re.sub(
@@ -984,6 +1340,8 @@ class InstrumentScorer:
                         if start_idx != -1 and end_idx > start_idx:
                             resp_text = resp_text[start_idx:end_idx + 1]
                         check_result = json.loads(resp_text)
+                        if self._telemetry:
+                            self._telemetry[-1]["parse_ok"] = True
 
                         if check_result.get("medical_reason_found"):
                             kw = check_result.get("keyword", "?")
@@ -1035,23 +1393,28 @@ class InstrumentScorer:
             scoring_preamble=self.instrument.get("scoring_preamble", ""),
         )
         pass_cfg = {**self.cfg, "max_tokens": pass_def.get("max_tokens", 2000)}
-        raw = self.backend.generate(prompt, pass_cfg)
+        raw = self._generate_with_telemetry(prompt, pass_cfg, pass_def.get("id", "aggregation"))
 
-        # Parse minimal response
-        text = re.sub(r"```(?:json)?|```", "", raw).strip()
-        try:
-            parsed = json.loads(text)
-        except json.JSONDecodeError:
-            start, end = text.find("{"), text.rfind("}")
-            if start != -1 and end > start:
-                try:
-                    parsed = json.loads(text[start:end + 1])
-                except json.JSONDecodeError:
-                    parsed = {}
-            else:
-                parsed = {}
-
-        return parsed.get("overall_summary", "")
+        # Reasoning models (Magistral, Qwen3, …) wrap the answer in a
+        # <think> block — sometimes with example JSON inside it — so a naive
+        # fence-strip + json.loads silently fails and the summary comes back
+        # empty.  Use the same robust extractor as the item passes.
+        parsed = _parse_json_object(raw)
+        if self._telemetry:
+            self._telemetry[-1]["parse_ok"] = parsed is not None
+        parsed = parsed or {}
+        summary = str(parsed.get("overall_summary", "") or "").strip()
+        if not summary:
+            self.logger.warning(
+                f"Aggregation pass {pass_def.get('id', '?')}: no usable "
+                f"overall_summary in LLM response — leaving it blank"
+            )
+            self._save_raw_debug(
+                self.instrument.get("id", "instrument"),
+                pass_def.get("id", "aggregation"),
+                raw,
+            )
+        return summary
 
     def _run_sequence_check_pass(
         self,
@@ -1076,18 +1439,24 @@ class InstrumentScorer:
             scoring_preamble=self.instrument.get("scoring_preamble", ""),
         )
         pass_cfg = {**self.cfg, "max_tokens": pass_def.get("max_tokens", 2000)}
-        raw = self.backend.generate(prompt, pass_cfg)
+        raw = self._generate_with_telemetry(prompt, pass_cfg, pass_def.get("id", "sequence_check"))
 
-        text = re.sub(r"```(?:json)?|```", "", raw).strip()
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError:
-            start, end = text.find("{"), text.rfind("}")
-            if start != -1 and end > start:
-                try:
-                    return json.loads(text[start:end + 1])
-                except json.JSONDecodeError:
-                    pass
+        parsed = _parse_json_object(raw)
+        if self._telemetry:
+            self._telemetry[-1]["parse_ok"] = (
+                isinstance(parsed, dict) and "sequence_correct" in parsed
+            )
+        if isinstance(parsed, dict) and "sequence_correct" in parsed:
+            return parsed
+        self.logger.warning(
+            f"Sequence-check pass {pass_def.get('id', '?')}: unparseable "
+            f"response — recording sequence_correct=None"
+        )
+        self._save_raw_debug(
+            self.instrument.get("id", "instrument"),
+            pass_def.get("id", "sequence_check"),
+            raw,
+        )
         return {"sequence_correct": None, "sequence_note": "parse error"}
 
     def _compute_result(
@@ -1095,6 +1464,7 @@ class InstrumentScorer:
         all_items: list[dict],
         instrument: dict,
         overall_note: str,
+        incomplete_passes: list[dict] | None = None,
     ) -> dict:
         """Build standardized ScoringResult dict."""
         # Extract sequence check if present
@@ -1117,6 +1487,7 @@ class InstrumentScorer:
         by_category: dict[str, dict] = {}
         critical_misses = []
         critical_false_positives = []
+        invalid_rating_ids = []
 
         for item in scored_items:
             item_id = item.get("id") or item.get("item")
@@ -1134,6 +1505,17 @@ class InstrumentScorer:
                 rating_numeric = int(rating)
             elif rating == "NA":
                 rating_numeric = None
+            if rating == "NA" and idef.get("type") != "conditional":
+                # NA is allowed only where the situation may not occur; here it means not done.
+                rating, rating_numeric = 0, 0
+                item.setdefault("validation_flags", []).append("NA on a non-conditional item — counted as 0")
+                self.logger.warning(f"Item {item_id}: NA on a non-conditional item — counted as 0")
+            elif rating_numeric is None and rating != "NA":
+                # Left out of the sum, as before, but no longer silently.
+                msg = f"invalid rating {rating!r} — not counted"
+                item.setdefault("validation_flags", []).append(msg)
+                invalid_rating_ids.append(item_id)
+                self.logger.warning(f"Item {item_id}: {msg}")
 
             # Scale labels
             scale_labels = idef.get("scale_labels", {})
@@ -1175,6 +1557,7 @@ class InstrumentScorer:
                 "id": item_id,
                 "name": idef.get("name", item.get("name", "")),
                 "category": category,
+                "critical": critical,
                 "rating": rating if rating == "NA" else rating_numeric,
                 "max_score": item_max if rating != "NA" else None,
                 "rating_label": rating_label,
@@ -1209,10 +1592,31 @@ class InstrumentScorer:
             "critical_misses": critical_misses,
             "overall_note": overall_note,
         }
+        if invalid_rating_ids:
+            result["invalid_rating_ids"] = invalid_rating_ids
 
         # Inject sequence_check fields if present (SPIKES)
         if sequence_check:
             result["sequence_correct"] = sequence_check.get("sequence_correct")
             result["sequence_note"] = sequence_check.get("sequence_note", "")
+
+        # Flag partial scoring so downstream can tell it apart from a clean run
+        if incomplete_passes:
+            present = {it["id"] for it in result_items}
+            missing_ids = sorted({
+                iid
+                for p in incomplete_passes
+                for iid in p.get("item_ids", [])
+                if iid not in present
+            })
+            result["incomplete_passes"] = incomplete_passes
+            if missing_ids:
+                result["missing_item_ids"] = missing_ids
+
+        # Per-LLM-call telemetry captured during this scorer's score() run.
+        # Aggregated downstream by analysis/cross_model_runtime.py for Block 3
+        # (wall-clock per pass, prompt / generated / reasoning token counts).
+        if self._telemetry:
+            result["pass_telemetry"] = list(self._telemetry)
 
         return result
